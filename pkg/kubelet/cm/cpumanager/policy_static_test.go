@@ -691,6 +691,96 @@ func runStaticPolicyTestCaseWithFeatureGate(t *testing.T, testCase staticPolicyT
 	runStaticPolicyTestCase(t, testCase)
 }
 
+func withPreferredCPUsAnnotation(pod *v1.Pod, value string) *v1.Pod {
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[PreferredCPUsAnnotationKey] = value
+	return pod
+}
+
+func TestStaticPolicyAddPreferredCPUs(t *testing.T) {
+	enabledOptions := map[string]string{PreferAnnotatedCPUsOption: "true"}
+	numaAffinity := func(bits ...int) bitmask.BitMask {
+		affinity, _ := bitmask.NewBitMask(bits...)
+		return affinity
+	}
+
+	testCases := []staticPolicyTest{
+		{
+			description:     "preferred CPUs fully available are honored",
+			topo:            topoSingleSocketHT,
+			options:         enabledOptions,
+			stAssignments:   state.ContainerCPUAssignments{},
+			stDefaultCPUSet: cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			pod:             withPreferredCPUsAnnotation(makePod("fakePod", "fakeContainer", "2000m", "2000m"), "2,6"),
+			expErr:          nil,
+			expCPUAlloc:     true,
+			expCSet:         cpuset.New(2, 6),
+		},
+		{
+			description:     "preferred CPUs partially available: free subset honored, remainder filled by allocator",
+			topo:            topoSingleSocketHT,
+			options:         enabledOptions,
+			stAssignments:   state.ContainerCPUAssignments{},
+			stDefaultCPUSet: cpuset.New(2, 3),
+			pod:             withPreferredCPUsAnnotation(makePod("fakePod", "fakeContainer", "2000m", "2000m"), "2,6"),
+			expErr:          nil,
+			expCPUAlloc:     true,
+			expCSet:         cpuset.New(2, 3),
+		},
+		{
+			description:     "preferred CPUs none available: falls back to default allocation",
+			topo:            topoSingleSocketHT,
+			options:         enabledOptions,
+			stAssignments:   state.ContainerCPUAssignments{},
+			stDefaultCPUSet: cpuset.New(1, 2, 3, 5, 6, 7),
+			pod:             withPreferredCPUsAnnotation(makePod("fakePod", "fakeContainer", "2000m", "2000m"), "0,4"),
+			expErr:          nil,
+			expCPUAlloc:     true,
+			expCSet:         cpuset.New(1, 5),
+		},
+		{
+			description:     "malformed annotation is ignored, default allocation used",
+			topo:            topoSingleSocketHT,
+			options:         enabledOptions,
+			stAssignments:   state.ContainerCPUAssignments{},
+			stDefaultCPUSet: cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			pod:             withPreferredCPUsAnnotation(makePod("fakePod", "fakeContainer", "2000m", "2000m"), "not-a-cpuset"),
+			expErr:          nil,
+			expCPUAlloc:     true,
+			expCSet:         cpuset.New(0, 4),
+		},
+		{
+			description:     "annotation ignored when option disabled",
+			topo:            topoSingleSocketHT,
+			options:         nil,
+			stAssignments:   state.ContainerCPUAssignments{},
+			stDefaultCPUSet: cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			pod:             withPreferredCPUsAnnotation(makePod("fakePod", "fakeContainer", "2000m", "2000m"), "2,6"),
+			expErr:          nil,
+			expCPUAlloc:     true,
+			expCSet:         cpuset.New(0, 4),
+		},
+		{
+			description:     "preferred CPUs take precedence over NUMA affinity hint",
+			topo:            topoDualSocketHT,
+			options:         enabledOptions,
+			stAssignments:   state.ContainerCPUAssignments{},
+			stDefaultCPUSet: cpuset.New(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+			pod:             withPreferredCPUsAnnotation(makePod("fakePod", "fakeContainer", "2000m", "2000m"), "1,7"),
+			topologyHint:    &topologymanager.TopologyHint{NUMANodeAffinity: numaAffinity(0), Preferred: true},
+			expErr:          nil,
+			expCPUAlloc:     true,
+			expCSet:         cpuset.New(1, 7),
+		},
+	}
+
+	for _, testCase := range testCases {
+		runStaticPolicyTestCaseWithFeatureGate(t, testCase)
+	}
+}
+
 func TestStaticPolicyReuseCPUs(t *testing.T) {
 	testCases := []struct {
 		staticPolicyTest
@@ -965,7 +1055,7 @@ func TestTopologyAwareAllocateCPUs(t *testing.T) {
 			continue
 		}
 
-		cpuAlloc, err := policy.allocateCPUs(st, tc.numRequested, tc.socketMask, cpuset.New())
+		cpuAlloc, err := policy.allocateCPUs(st, tc.numRequested, tc.socketMask, cpuset.New(), cpuset.New())
 		if err != nil {
 			t.Errorf("StaticPolicy allocateCPUs() error (%v). expected CPUSet %v not error %v",
 				tc.description, tc.expCSet, err)

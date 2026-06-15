@@ -43,6 +43,13 @@ const (
 	PolicyStatic policyName = "static"
 	// ErrorSMTAlignment represents the type of an SMTAlignmentError
 	ErrorSMTAlignment = "SMTAlignmentError"
+
+	// PreferredCPUsAnnotationKey is the pod annotation used to hint a preferred
+	// set of CPU IDs for exclusive allocation, e.g. "0-3,8". It is honored only
+	// as a soft preference, and only when the prefer-annotated-cpus static
+	// policy option is enabled. CPUs that are not free are ignored; the rest of
+	// the request is filled by the normal topology-aware allocator.
+	PreferredCPUsAnnotationKey = "cpumanager.kubernetes.io/preferred-cpus"
 )
 
 // SMTAlignmentError represents an error due to SMT alignment
@@ -388,7 +395,8 @@ func (p *staticPolicy) Allocate(s state.State, pod *v1.Pod, container *v1.Contai
 	klog.InfoS("Topology Affinity", "pod", klog.KObj(pod), "containerName", container.Name, "affinity", hint)
 
 	// Allocate CPUs according to the NUMA affinity contained in the hint.
-	cpuAllocation, err := p.allocateCPUs(s, numCPUs, hint.NUMANodeAffinity, p.cpusToReuse[string(pod.UID)])
+	preferredCPUs := p.preferredCPUs(pod)
+	cpuAllocation, err := p.allocateCPUs(s, numCPUs, hint.NUMANodeAffinity, p.cpusToReuse[string(pod.UID)], preferredCPUs)
 	if err != nil {
 		klog.ErrorS(err, "Unable to allocate CPUs", "pod", klog.KObj(pod), "containerName", container.Name, "numCPUs", numCPUs)
 		return err
@@ -429,19 +437,42 @@ func (p *staticPolicy) RemoveContainer(s state.State, podUID string, containerNa
 	return nil
 }
 
-func (p *staticPolicy) allocateCPUs(s state.State, numCPUs int, numaAffinity bitmask.BitMask, reusableCPUs cpuset.CPUSet) (topology.Allocation, error) {
+func (p *staticPolicy) allocateCPUs(s state.State, numCPUs int, numaAffinity bitmask.BitMask, reusableCPUs cpuset.CPUSet, preferredCPUs cpuset.CPUSet) (topology.Allocation, error) {
 	klog.InfoS("AllocateCPUs", "numCPUs", numCPUs, "socket", numaAffinity)
 
 	allocatableCPUs := p.GetAvailableCPUs(s).Union(reusableCPUs)
 
-	// If there are aligned CPUs in numaAffinity, attempt to take those first.
 	result := topology.EmptyAllocation()
-	if numaAffinity != nil {
-		alignedCPUs := p.getAlignedCPUs(numaAffinity, allocatableCPUs)
+
+	// Best-effort: honor the pod's preferred CPUs before anything else. Only
+	// CPUs that are actually free are considered, and we never take more than
+	// requested. The selection still goes through takeByTopology so alignment
+	// options (e.g. full-pcpus-only) constrain the preferred chunk like any
+	// other. If it cannot be satisfied we log and fall back silently: this is
+	// a hint, not a guarantee.
+	if preferredCPUs.Size() > 0 {
+		wantedCPUs := preferredCPUs.Intersection(allocatableCPUs)
+		numPreferredToAlloc := wantedCPUs.Size()
+		if numCPUs < numPreferredToAlloc {
+			numPreferredToAlloc = numCPUs
+		}
+		if numPreferredToAlloc > 0 {
+			allocatedCPUs, err := p.takeByTopology(wantedCPUs, numPreferredToAlloc)
+			if err != nil {
+				klog.InfoS("Static policy: unable to honor preferred CPUs, falling back to default allocation", "preferredCPUs", preferredCPUs.String(), "err", err)
+			} else {
+				result.CPUs = result.CPUs.Union(allocatedCPUs)
+			}
+		}
+	}
+
+	// If there are aligned CPUs in numaAffinity, attempt to take those next.
+	if numaAffinity != nil && result.CPUs.Size() < numCPUs {
+		alignedCPUs := p.getAlignedCPUs(numaAffinity, allocatableCPUs.Difference(result.CPUs))
 
 		numAlignedToAlloc := alignedCPUs.Size()
-		if numCPUs < numAlignedToAlloc {
-			numAlignedToAlloc = numCPUs
+		if numCPUs-result.CPUs.Size() < numAlignedToAlloc {
+			numAlignedToAlloc = numCPUs - result.CPUs.Size()
 		}
 
 		allocatedCPUs, err := p.takeByTopology(alignedCPUs, numAlignedToAlloc)
@@ -465,6 +496,26 @@ func (p *staticPolicy) allocateCPUs(s state.State, numCPUs int, numaAffinity bit
 
 	klog.InfoS("AllocateCPUs", "result", result.String())
 	return result, nil
+}
+
+// preferredCPUs reads and parses the per-pod preferred-CPUs annotation. It
+// returns the empty set when the prefer-annotated-cpus option is disabled, the
+// annotation is absent, or the value is malformed (a bad hint must never block
+// a legitimate allocation).
+func (p *staticPolicy) preferredCPUs(pod *v1.Pod) cpuset.CPUSet {
+	if !p.options.PreferAnnotatedCPUs {
+		return cpuset.New()
+	}
+	raw, ok := pod.Annotations[PreferredCPUsAnnotationKey]
+	if !ok {
+		return cpuset.New()
+	}
+	parsed, err := cpuset.Parse(raw)
+	if err != nil {
+		klog.InfoS("Static policy: ignoring malformed preferred-cpus annotation", "pod", klog.KObj(pod), "annotation", PreferredCPUsAnnotationKey, "value", raw, "err", err)
+		return cpuset.New()
+	}
+	return parsed
 }
 
 func (p *staticPolicy) guaranteedCPUs(pod *v1.Pod, container *v1.Container) int {
