@@ -35,12 +35,14 @@ const (
 	DistributeCPUsAcrossCoresOption string = "distribute-cpus-across-cores"
 	StrictCPUReservationOption      string = "strict-cpu-reservation"
 	PreferAlignByUnCoreCacheOption  string = "prefer-align-cpus-by-uncorecache"
+	PreferAnnotatedCPUsOption       string = "prefer-annotated-cpus"
 )
 
 var (
 	alphaOptions = sets.New[string](
 		AlignBySocketOption,
 		DistributeCPUsAcrossCoresOption,
+		PreferAnnotatedCPUsOption,
 	)
 	betaOptions = sets.New[string](
 		StrictCPUReservationOption,
@@ -97,6 +99,12 @@ type StaticPolicyOptions struct {
 	// Flag that makes best-effort to align CPUs to a uncorecache boundary
 	// As long as there are CPUs available, pods will be admitted if the condition is not met.
 	PreferAlignByUncoreCacheOption bool
+	// Flag to make a best-effort attempt to honor the per-pod preferred-CPUs
+	// annotation (PreferredCPUsAnnotationKey). It only ever influences which
+	// CPUs are picked from the free pool: requested-but-unavailable CPUs are
+	// silently ignored and the remainder of the request is satisfied by the
+	// normal topology-aware allocator. It never affects pod admission.
+	PreferAnnotatedCPUs bool
 }
 
 // NewStaticPolicyOptions creates a StaticPolicyOptions struct from the user configuration.
@@ -144,6 +152,12 @@ func NewStaticPolicyOptions(policyOptions map[string]string) (StaticPolicyOption
 				return opts, fmt.Errorf("bad value for option %q: %w", name, err)
 			}
 			opts.PreferAlignByUncoreCacheOption = optValue
+		case PreferAnnotatedCPUsOption:
+			optValue, err := strconv.ParseBool(value)
+			if err != nil {
+				return opts, fmt.Errorf("bad value for option %q: %w", name, err)
+			}
+			opts.PreferAnnotatedCPUs = optValue
 		default:
 			// this should never be reached, we already detect unknown options,
 			// but we keep it as further safety.
